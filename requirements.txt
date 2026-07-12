@@ -1,0 +1,19 @@
+pandas>=1.5
+numpy>=1.23
+scikit-learn>=1.2
+streamlit>=1.28
+folium>=0.14
+streamlit-folium>=0.15
+matplotlib>=3.6
+seaborn>=0.12
+joblib>=1.2
+pyproj>=3.5
+requests>=2.28
+
+# 아래 두 패키지는 선택 설치입니다.
+# 설치되어 있지 않으면 RandomForestRegressor로 자동 fallback 됩니다. (src/train_model.py 참고)
+lightgbm>=4.0
+xgboost>=2.0
+
+# feature_table 캐시(parquet) 저장용 (선택)
+pyarrow>=12.0
