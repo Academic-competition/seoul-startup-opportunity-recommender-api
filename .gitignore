@@ -6,6 +6,9 @@ data/processed/*.parquet
 models/*.pkl
 models/*.png
 
+# 웹 데모 연동용 배치 산출물 (모델 서버 기동 시 api/serving.py가 재생성)
+exports/
+
 # Python
 __pycache__/
 *.pyc

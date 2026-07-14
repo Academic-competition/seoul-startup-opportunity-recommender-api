@@ -10,6 +10,11 @@ joblib>=1.2
 pyproj>=3.5
 requests>=2.28
 
+# 웹 데모(sanggwon-web) 연동용 FastAPI 모델 서버 (api/server.py)
+fastapi>=0.110
+uvicorn[standard]>=0.27
+python-dotenv>=1.0
+
 # 아래 두 패키지는 선택 설치입니다.
 # 설치되어 있지 않으면 RandomForestRegressor로 자동 fallback 됩니다. (src/train_model.py 참고)
 lightgbm>=4.0

@@ -30,6 +30,16 @@ config.py
 
 import os
 
+# 프로젝트 루트의 .env 파일이 있으면 자동 로드 (SEOUL_API_KEY 주입 편의).
+# .env 는 .gitignore 대상이라 커밋되지 않는다. python-dotenv 미설치 시 조용히 건너뛴다.
+try:
+    from dotenv import load_dotenv
+
+    _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    load_dotenv(os.path.join(_ROOT, ".env"))
+except ImportError:
+    pass
+
 # 1) 인증키 (환경변수 SEOUL_API_KEY 로만 주입, 코드에는 절대 하드코딩하지 않는다)
 SEOUL_API_KEY = os.environ.get("SEOUL_API_KEY", "")
 

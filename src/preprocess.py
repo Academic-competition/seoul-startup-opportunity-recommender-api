@@ -139,6 +139,26 @@ def _apply_api_aliases(df: pd.DataFrame, dataset_key: str, verbose: bool = True)
         if verbose:
             print("  [API 매칭] 'STDR_YYQU_CD'  ->  '기준_년_코드' + '기준_분기_코드' (분리)")
 
+    # 서울 열린데이터광장에서 CSV를 직접 다운로드하면 헤더가 한글이며,
+    # 연도+분기가 '기준_년분기_코드'(예: 20261) 한 컬럼으로 합쳐져 온다.
+    # 병합 키(기준_년_코드/기준_분기_코드)로 쓰기 위해 분리한다.
+    if "기준_년분기_코드" in df.columns and not (
+        "기준_년_코드" in df.columns and "기준_분기_코드" in df.columns
+    ):
+        yq = df["기준_년분기_코드"].astype(str).str.split(".").str[0]
+        df["기준_년_코드"] = pd.to_numeric(yq.str[:4], errors="coerce")
+        df["기준_분기_코드"] = pd.to_numeric(yq.str[4:5], errors="coerce")
+        df = df.drop(columns=["기준_년분기_코드"])
+        if verbose:
+            print("  [CSV 매칭] '기준_년분기_코드'  ->  '기준_년_코드' + '기준_분기_코드' (분리)")
+
+    # 점포 데이터 CSV는 점포 수 컬럼이 '전체_점포_수'로 온다.
+    # feature engineering이 기대하는 '점포_수'로 맞춘다. (difflib 오매칭 방지)
+    if "전체_점포_수" in df.columns and "점포_수" not in df.columns:
+        df = df.rename(columns={"전체_점포_수": "점포_수"})
+        if verbose:
+            print("  [CSV 매칭] '전체_점포_수'  ->  '점포_수'")
+
     return df
 
 
