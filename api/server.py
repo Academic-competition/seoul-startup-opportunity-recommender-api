@@ -99,3 +99,9 @@ def meta_industries():
 @app.get("/meta/sangwons")
 def meta_sangwons():
     return _serving(app).meta_sangwons()
+
+
+@app.get("/sangwon/{code}/industries")
+def sangwon_industries(code: int):
+    """지역 우선 플로우: 특정 상권의 업종별 요약·랭킹 (매출·생존율·경쟁·기회점수)."""
+    return _serving(app).sangwon_industries(code)

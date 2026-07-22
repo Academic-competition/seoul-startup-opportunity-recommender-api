@@ -14,6 +14,7 @@ lib/normalize.ts(analyzeViaModel / metaViaModel)에 정의되어 있다. 여기�
 
 from __future__ import annotations
 
+import gzip
 import json
 import math
 import os
@@ -250,8 +251,65 @@ class ServingData:
                 parts.append(f"동일 업종의 실측 폐업률 기준 3년 생존율은 약 {round(survival_prob*100)}%로 폐업 위험을 고려해야 합니다.")
         return " ".join(parts) if parts else "데이터 기반 해석을 생성할 수 없습니다."
 
+    # ---- 지역 우선: 상권 내 업종 랭킹 (위치 먼저 플로우) ----
+    def _pack_industry_row(self, rec) -> dict:
+        icode = str(rec.get("서비스_업종_코드"))
+        store_count = _f(rec.get("점포_수")) or 0
+        franchise = _f(rec.get("프랜차이즈_점포_수"))
+        fr = round(franchise / store_count, 4) if (franchise is not None and store_count) else None
+        pct = _f(rec.get("예상매출_백분위"))
+        return {
+            "code": icode,
+            "name": rec.get("서비스_업종_코드_명"),
+            "monthlyEstimateKRW": _i(rec.get("예상_매출")) or 0,
+            "salesPercentile": round(pct, 1) if pct is not None else None,
+            "survivalProbability": self.survival_by_industry.get(icode),
+            "storeCount": _i(store_count),
+            "franchiseRatio": fr,
+            "opportunityScore": round(_f(rec.get("상권내_기회점수")) or 0.0, 1),
+        }
+
+    def _pack_sangwon_industries(self, code: int, sub: pd.DataFrame) -> dict:
+        sango = self.sangwon_meta.get(int(code), {})
+        items = [self._pack_industry_row(r) for r in sub.to_dict("records")]
+        # 기본 정렬: 창업기회점수 내림차순 (웹에서 매출순 토글로 재정렬 가능)
+        items.sort(key=lambda x: x["opportunityScore"], reverse=True)
+        foot = _i(sub.iloc[0].get("총_유동인구_수")) if len(sub) else None
+        return {
+            "sangwon": {
+                "code": int(code),
+                "name": sango.get("name"),
+                "category": sango.get("category"),
+                "gu": sango.get("gu"),
+                "dong": sango.get("dong"),
+                "lat": sango.get("lat"),
+                "lon": sango.get("lon"),
+                "footTraffic": foot,
+            },
+            "dataAsOf": self.data_as_of,
+            "survivalGranularity": SURVIVAL_GRANULARITY,
+            "industryCount": len(items),
+            "industries": items,
+        }
+
+    def sangwon_industries(self, sangwon_code: int) -> dict:
+        """특정 상권의 업종별 요약(매출·생존율·경쟁·기회점수)을 랭킹으로 반환."""
+        code = int(sangwon_code)
+        sub = self.snap[self.snap["상권_코드"] == code]
+        return self._pack_sangwon_industries(code, sub)
+
+    def _all_sangwon_industries(self) -> dict:
+        """전체 상권 → 업종 랭킹 사전계산 (정적 산출물 by-sangwon.json.gz 용)."""
+        table = {}
+        for code, sub in self.snap.groupby("상권_코드"):
+            payload = self._pack_sangwon_industries(int(code), sub)
+            if payload["industries"]:
+                table[str(int(code))] = payload
+        return table
+
     # ---- exports (히트맵/메타 정적 산출물) ----
-    def write_exports(self, out_dir: str = EXPORTS_DIR, verbose: bool = True):
+    def write_exports(self, out_dir: str = EXPORTS_DIR, verbose: bool = True,
+                      include_analyze: bool = False):
         os.makedirs(os.path.join(out_dir, "meta"), exist_ok=True)
         os.makedirs(os.path.join(out_dir, "heatmap"), exist_ok=True)
 
@@ -289,8 +347,37 @@ class ServingData:
             with open(os.path.join(out_dir, "heatmap", f"{code}.json"), "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False)
             n += 1
+
+        # analyze/ : 상권×업종 단건 예측 원천 수치를 업종별 파일에 미리 계산해 둔다.
+        # (웹 데모가 모델 서버 없이도 실데이터로 /api/analyze 를 응답하기 위한 정적 폴백)
+        na = 0
+        if include_analyze:
+            adir = os.path.join(out_dir, "analyze")
+            os.makedirs(adir, exist_ok=True)
+            for ind in self.industries:
+                code = ind["code"]
+                sub = self.snap[self.snap["서비스_업종_코드"] == code]
+                payload = {}
+                for rec in sub.to_dict("records"):
+                    sc = _i(rec.get("상권_코드"))
+                    if sc is None:
+                        continue
+                    payload[str(sc)] = self.predict(sc, code)
+                # gzip 압축 저장 (용량↓). 웹 라우트가 zlib로 해제해서 읽는다.
+                with gzip.open(os.path.join(adir, f"{code}.json.gz"), "wt", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False)
+                na += 1
+
+        # by-sangwon.json.gz : 지역 우선 뷰 (상권 → 업종 랭킹). 단일 gzip(상권코드→payload).
+        by_sangwon = self._all_sangwon_industries()
+        with gzip.open(os.path.join(out_dir, "by-sangwon.json.gz"), "wt", encoding="utf-8") as f:
+            json.dump(by_sangwon, f, ensure_ascii=False)
+        nby = len(by_sangwon)
+
         if verbose:
-            print(f"  exports 작성 완료: meta 2개 + heatmap {n}개 업종 -> {out_dir}")
+            extra = f" + analyze {na}개 업종" if include_analyze else ""
+            print(f"  exports 작성 완료: meta 2개 + heatmap {n}개 업종 "
+                  f"+ by-sangwon {nby}개 상권{extra} -> {out_dir}")
 
 
 # ------------------------------------------------------------------
@@ -320,6 +407,30 @@ def build_serving(verbose: bool = True) -> ServingData:
     snap["예상매출_백분위"] = (
         snap.groupby("서비스_업종_코드")["예상_매출"].rank(pct=True) * 100
     )
+
+    # 지역 우선 뷰용: '상권 내' 업종 간 창업기회점수 (상권별로 컴포넌트 재정규화).
+    # 유동인구(총_유동인구_수)는 상권 단위라 업종 간 동일 → 상수(50)로 취급하고,
+    # 예상매출·경쟁완화(점포당 유동인구)·폐업위험으로 업종 간 변별한다.
+    def _norm100(s: pd.Series) -> pd.Series:
+        mn, mx = s.min(), s.max()
+        if pd.isna(mn) or pd.isna(mx) or mx == mn:
+            return pd.Series(50.0, index=s.index)
+        return (s - mn) / (mx - mn) * 100.0
+
+    g = snap.groupby("상권_코드")
+    sales_score = g["예상_매출"].transform(_norm100)
+    comp_score = (
+        g["점포당_유동인구"].transform(_norm100)
+        if "점포당_유동인구" in snap.columns else pd.Series(50.0, index=snap.index)
+    )
+    risk_score = (
+        g["폐업_률"].transform(_norm100)
+        if "폐업_률" in snap.columns else pd.Series(0.0, index=snap.index)
+    )
+    snap["_상권내_raw기회"] = (
+        sales_score * 0.40 + 50.0 * 0.25 + comp_score * 0.20 - risk_score * 0.15
+    )
+    snap["상권내_기회점수"] = snap.groupby("상권_코드")["_상권내_raw기회"].transform(_norm100)
 
     # 업종 단위(서울 전체) 평균 폐업률 → 3년 생존율
     survival_by_industry = {}
