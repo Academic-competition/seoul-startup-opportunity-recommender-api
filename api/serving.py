@@ -88,6 +88,132 @@ def _ratio_slices(rec, cols, labels) -> list | None:
     return [{"label": lb, "ratio": round(v / total, 4)} for lb, v in zip(labels, vals)]
 
 
+# ---- 치안 참고 (자치구 5대 범죄) ------------------------------------
+# 데이터: 서울 열린데이터광장 '서울시 5대 범죄 발생현황 통계'(자치구별) CSV를
+# data/raw/crime.csv 로 두면 로드된다. 없으면 None → 웹이 '예시 데이터' 배지로 폴백.
+# 인구 보정(선택): data/raw/gu_population.csv (자치구·인구 컬럼) 있으면 10만명당 발생률 계산.
+CRIME_CSV = os.path.join(BASE_DIR, "data", "raw", "crime.csv")
+GU_POP_CSV = os.path.join(BASE_DIR, "data", "raw", "gu_population.csv")
+CRIME_TYPES = [("살인", "살인"), ("강도", "강도"), ("강간", "성범죄"), ("절도", "절도"), ("폭력", "폭력")]
+
+
+def _read_csv_any_encoding(path: str, **kwargs):
+    for enc in ["utf-8-sig", "utf-8", "cp949", "euc-kr"]:
+        try:
+            return pd.read_csv(path, encoding=enc, **kwargs)
+        except (UnicodeDecodeError, UnicodeError):
+            continue
+    return None
+
+
+def _load_crime_stats(known_gus: set, verbose: bool = True) -> dict | None:
+    """
+    자치구별 5대 범죄 '발생' 건수를 방어적으로 파싱한다.
+    통계 CSV는 배포본마다 헤더가 달라(멀티행 헤더/죄종별 발생·검거 열) 키워드로 찾는다.
+    실패하면 None (파이프라인은 죽지 않고 웹이 예시 데이터로 폴백).
+    """
+    if not os.path.exists(CRIME_CSV):
+        return None
+    try:
+        # 멀티행 헤더 대응: 우선 헤더 2행을 합쳐 보고, 자치구 값이 나오는 형태를 고른다.
+        df = _read_csv_any_encoding(CRIME_CSV, header=None, low_memory=False)
+        if df is None or df.empty:
+            return None
+
+        # 헤더 행 수 추정: '자치구' 텍스트가 들어있는 첫 행까지를 헤더로 본다 (최대 3행)
+        header_rows = 1
+        for i in range(min(3, len(df))):
+            row_text = " ".join(str(v) for v in df.iloc[i].tolist())
+            if "자치구" in row_text or "구분" in row_text:
+                header_rows = i + 1
+        header = df.iloc[:header_rows].fillna("").astype(str)
+        cols = [" ".join(header[c].tolist()).strip() for c in df.columns]
+        body = df.iloc[header_rows:].reset_index(drop=True)
+        body.columns = cols
+
+        # 자치구 컬럼: 값에 known_gus(강남구 등)가 다수 등장하는 첫 컬럼
+        gu_col = None
+        for c in body.columns:
+            vals = body[c].astype(str).str.strip()
+            if (vals.isin(known_gus)).sum() >= 10:
+                gu_col = c
+                break
+        if gu_col is None:
+            return None
+
+        # 연도 컬럼(있으면 최신 연도만)
+        year = None
+        year_col = next((c for c in body.columns if ("기간" in c or "년" in c or "시점" in c)), None)
+        if year_col is not None:
+            yr = pd.to_numeric(body[year_col].astype(str).str.extract(r"(\d{4})")[0], errors="coerce")
+            if yr.notna().any():
+                year = int(yr.max())
+                body = body[yr == year]
+
+        # 죄종별 '발생' 컬럼 (발생/검거 열이 나뉘면 발생 우선, 없으면 죄종명 단독 컬럼)
+        def _find_col(keyword: str):
+            cands = [c for c in body.columns if keyword in c]
+            occur = [c for c in cands if "발생" in c]
+            pick = occur or [c for c in cands if "검거" not in c]
+            return pick[0] if pick else None
+
+        type_cols = {label: _find_col(kw) for kw, label in CRIME_TYPES}
+        if not any(type_cols.values()):
+            return None
+
+        by_gu: dict = {}
+        for r in body.to_dict("records"):
+            gu = str(r.get(gu_col, "")).strip()
+            if gu not in known_gus:
+                continue
+            by_type = []
+            total = 0.0
+            for kw, label in CRIME_TYPES:
+                col = type_cols.get(label)
+                v = _f(str(r.get(col, "")).replace(",", "")) if col else None
+                if v is not None:
+                    by_type.append({"label": label, "count": int(round(v))})
+                    total += v
+            if by_type:
+                by_gu[gu] = {"total": int(round(total)), "byType": by_type}
+        if len(by_gu) < 10:
+            return None
+
+        # 인구 보정 (선택 파일)
+        pop_by_gu: dict = {}
+        if os.path.exists(GU_POP_CSV):
+            pdf = _read_csv_any_encoding(GU_POP_CSV, low_memory=False)
+            if pdf is not None:
+                gcol = next((c for c in pdf.columns if pdf[c].astype(str).str.strip().isin(known_gus).sum() >= 10), None)
+                ncol = next((c for c in pdf.columns if ("인구" in str(c) or "계" == str(c).strip())), None)
+                if gcol and ncol:
+                    for r in pdf.to_dict("records"):
+                        gu = str(r.get(gcol, "")).strip()
+                        v = _f(str(r.get(ncol, "")).replace(",", ""))
+                        if gu in known_gus and v:
+                            pop_by_gu[gu] = v
+
+        totals = sorted((v["total"] for v in by_gu.values()))
+        seoul_avg = sum(totals) / len(totals) if totals else None
+        # 발생 건수 적은 순 순위 (1 = 가장 적음)
+        ranks = {gu: 1 + sum(1 for t in totals if t < v["total"]) for gu, v in by_gu.items()}
+
+        if verbose:
+            print(f"  [치안] crime.csv 로드: {len(by_gu)}개 자치구, 기준연도 {year}, "
+                  f"인구보정 {'O' if pop_by_gu else 'X'}")
+        return {
+            "year": str(year) if year else "unknown",
+            "byGu": by_gu,
+            "rankByGu": ranks,
+            "guCount": len(by_gu),
+            "seoulAvgTotal": seoul_avg,
+            "popByGu": pop_by_gu,
+        }
+    except Exception as e:  # 통계 CSV 포맷 편차 방어 — 실패해도 서빙은 계속
+        print(f"  [치안] crime.csv 파싱 실패(예시 데이터 폴백): {e}")
+        return None
+
+
 def _build_detail_sources(raw: dict, gu_by_sangwon: dict) -> dict:
     """
     상세 분석 소스를 '클리핑 전 원본(raw CSV)'에서 구축한다.
@@ -275,6 +401,9 @@ class ServingData:
         self.pop_latest = d.get("pop_latest", {})
         self.agg_seoul = d.get("agg_seoul", {})
         self.agg_gu = d.get("agg_gu", {})
+        self.crime_stats = d.get("crime_stats")  # None이면 웹이 '예시 데이터'로 폴백
+        if self.crime_stats:
+            self.sources.append("서울 열린데이터광장 — 서울시 5대 범죄 발생현황 (자치구, 경찰청)")
         self.sources = [
             "서울 열린데이터광장 상권분석서비스 — 추정매출-상권",
             "서울 열린데이터광장 상권분석서비스 — 길단위인구-상권",
@@ -519,6 +648,30 @@ class ServingData:
                 },
                 "note": "상권 단위 데이터 집계 기준 (자치구=구 내 상권 합, 서울=전체 상권 합)",
             },
+            "safety": self._safety(gu_name),
+        }
+
+    def _safety(self, gu_name: str | None) -> dict | None:
+        """치안 참고 — 자치구 5대 범죄 (crime.csv 로드 시에만; 기회점수에는 미반영)."""
+        cs = self.crime_stats
+        if not cs or not gu_name:
+            return None
+        gu = cs["byGu"].get(str(gu_name))
+        if not gu:
+            return None
+        pop = cs["popByGu"].get(str(gu_name))
+        per100k = round(gu["total"] / pop * 100_000, 1) if pop else None
+        return {
+            "year": cs["year"],
+            "guName": gu_name,
+            "totalIncidents": gu["total"],
+            "byType": gu["byType"],
+            "rankAmongGus": cs["rankByGu"].get(str(gu_name)),
+            "guCount": cs["guCount"],
+            "seoulAvgIncidents": round(cs["seoulAvgTotal"], 1) if cs["seoulAvgTotal"] else None,
+            "per100k": per100k,
+            "granularity": "gu",
+            "basis": "police_5crimes",
         }
 
     # ---- 지역 우선: 상권 내 업종 랭킹 (위치 먼저 플로우) ----
@@ -752,6 +905,10 @@ def build_serving(verbose: bool = True) -> ServingData:
     # 상세 분석 소스 — 클리핑 전 원본(raw)에서 구축 (추이·증감·비교의 정직성)
     gu_by_sangwon = {code: m.get("gu") for code, m in sangwon_meta.items()}
     detail_sources = _build_detail_sources(raw, gu_by_sangwon)
+
+    # 치안 참고 (자치구 5대 범죄) — crime.csv 있으면 로드, 없으면 None(웹이 예시 폴백)
+    known_gus = {m.get("gu") for m in sangwon_meta.values() if m.get("gu")}
+    detail_sources["crime_stats"] = _load_crime_stats(known_gus, verbose=verbose)
 
     serving = ServingData(
         snap=snap, sangwon_meta=sangwon_meta, industries=industries,
