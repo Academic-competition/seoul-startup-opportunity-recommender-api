@@ -106,6 +106,70 @@ def _read_csv_any_encoding(path: str, **kwargs):
     return None
 
 
+def _load_gu_population(known_gus: set) -> dict:
+    """
+    자치구별 주민등록인구 파싱 (열린데이터광장 통계 CSV — 멀티행 헤더 대응).
+    형태 예: 헤더 2행(자치구별(1)/성별(1)/합계/0세...), 데이터 행(구명, 합계|남자|여자, 총인구, ...).
+    반환: {구명: 총인구}. 실패 시 빈 dict (per100k만 생략됨).
+    """
+    if not os.path.exists(GU_POP_CSV):
+        return {}
+    try:
+        df = _read_csv_any_encoding(GU_POP_CSV, header=None, low_memory=False)
+        if df is None or df.empty:
+            return {}
+        # 데이터 시작 행 = 어떤 셀이든 자치구명이 처음 등장하는 행
+        first_data = None
+        gu_col = None
+        for i in range(min(8, len(df))):
+            row = [str(v).strip() for v in df.iloc[i].tolist()]
+            hit = next((j for j, v in enumerate(row) if v in known_gus), None)
+            if hit is not None:
+                first_data, gu_col = i, hit
+                break
+        if first_data is None:
+            return {}
+        header = df.iloc[:first_data].fillna("").astype(str)
+        labels = [" ".join(header[c].tolist()).strip() for c in df.columns]
+        body = df.iloc[first_data:].reset_index(drop=True)
+
+        # 성별/구분 컬럼(합계·남자·여자 값)이 있으면 '합계' 행만 사용
+        sex_col = None
+        for j in range(len(df.columns)):
+            vals = set(str(v).strip() for v in body[j].dropna().tolist()[:60])
+            if j != gu_col and vals and vals <= {"합계", "남자", "여자", "계", "남", "여", "nan", ""}:
+                sex_col = j
+                break
+
+        # 인구 컬럼 = 헤더 라벨에 '합계'/'인구'/'계'가 들어간 첫 수치 열 (구/성별 열 제외)
+        pop_col = None
+        for j, lb in enumerate(labels):
+            if j in (gu_col, sex_col):
+                continue
+            if ("합계" in lb) or ("인구" in lb) or lb.endswith("계"):
+                pop_col = j
+                break
+        if pop_col is None:
+            pop_col = next((j for j in range(len(df.columns)) if j not in (gu_col, sex_col)), None)
+        if pop_col is None:
+            return {}
+
+        out: dict = {}
+        for r in body.to_dict("records"):
+            gu = str(r.get(gu_col, "")).strip()
+            if gu not in known_gus:
+                continue
+            if sex_col is not None and str(r.get(sex_col, "")).strip() not in ("합계", "계"):
+                continue
+            v = _f(str(r.get(pop_col, "")).replace(",", ""))
+            if v and v > 10_000:  # 자치구 인구 하한 방어
+                out[gu] = v
+        return out
+    except Exception as e:
+        print(f"  [치안] gu_population.csv 파싱 실패(인구 보정 생략): {e}")
+        return {}
+
+
 def _load_crime_stats(known_gus: set, verbose: bool = True) -> dict | None:
     """
     자치구별 5대 범죄 '발생' 건수를 방어적으로 파싱한다.
@@ -180,18 +244,7 @@ def _load_crime_stats(known_gus: set, verbose: bool = True) -> dict | None:
             return None
 
         # 인구 보정 (선택 파일)
-        pop_by_gu: dict = {}
-        if os.path.exists(GU_POP_CSV):
-            pdf = _read_csv_any_encoding(GU_POP_CSV, low_memory=False)
-            if pdf is not None:
-                gcol = next((c for c in pdf.columns if pdf[c].astype(str).str.strip().isin(known_gus).sum() >= 10), None)
-                ncol = next((c for c in pdf.columns if ("인구" in str(c) or "계" == str(c).strip())), None)
-                if gcol and ncol:
-                    for r in pdf.to_dict("records"):
-                        gu = str(r.get(gcol, "")).strip()
-                        v = _f(str(r.get(ncol, "")).replace(",", ""))
-                        if gu in known_gus and v:
-                            pop_by_gu[gu] = v
+        pop_by_gu = _load_gu_population(known_gus)
 
         totals = sorted((v["total"] for v in by_gu.values()))
         seoul_avg = sum(totals) / len(totals) if totals else None
