@@ -54,6 +54,156 @@ AGE_BANDS = [
     ("연령대_60_이상_유동인구_수", "60s+"),
 ]
 
+# ---- 상세 분석용 컬럼 매핑 (golmok 벤치마크 확장 — 보유 CSV의 미사용 컬럼 활용) ----
+DAY_LABELS = ["월", "화", "수", "목", "금", "토", "일"]
+SALES_DAY_COLS = [f"{d}요일_매출_금액" for d in DAY_LABELS]
+POP_DAY_COLS = [f"{d}요일_유동인구_수" for d in DAY_LABELS]
+
+TIME_LABELS = ["00~06", "06~11", "11~14", "14~17", "17~21", "21~24"]
+SALES_TIME_COLS = [f"시간대_{t}_매출_금액" for t in TIME_LABELS]
+POP_TIME_COLS = [f"시간대_{t.replace('~', '_')}_유동인구_수" for t in TIME_LABELS]
+
+GENDER_LABELS = ["남성", "여성"]
+SALES_GENDER_COLS = [f"{g}_매출_금액" for g in GENDER_LABELS]
+POP_GENDER_COLS = [f"{g}_유동인구_수" for g in GENDER_LABELS]
+
+AGE_SALES_BANDS = [
+    ("연령대_10_매출_금액", "10s"),
+    ("연령대_20_매출_금액", "20s"),
+    ("연령대_30_매출_금액", "30s"),
+    ("연령대_40_매출_금액", "40s"),
+    ("연령대_50_매출_금액", "50s"),
+    ("연령대_60_이상_매출_금액", "60s+"),
+]
+
+FOOT_TREND_MAX_QUARTERS = 8  # 유동인구는 21분기 보유 — payload 크기 위해 최근 N개만
+
+
+def _ratio_slices(rec, cols, labels) -> list | None:
+    """컬럼 묶음 → [{label, ratio}] (그룹 합 대비 비중). 합이 0이거나 컬럼 없으면 None."""
+    vals = [(_f(rec.get(c)) or 0.0) for c in cols]
+    total = sum(vals)
+    if total <= 0:
+        return None
+    return [{"label": lb, "ratio": round(v / total, 4)} for lb, v in zip(labels, vals)]
+
+
+def _build_detail_sources(raw: dict, gu_by_sangwon: dict) -> dict:
+    """
+    상세 분석 소스를 '클리핑 전 원본(raw CSV)'에서 구축한다.
+
+    학습 파이프라인(preprocess)은 IQR 클리핑으로 극단치를 완화하는데, 이는 모델에는
+    적절하지만 추이·증감·비교 지표에서는 상위 상권 값이 상한에 고정되어 분기 변화가
+    지워진다. 그래서 리포트 상세 지표는 원본 값으로 계산한다(정직성).
+    """
+    out = {
+        "hist_by_key": {},          # (상권,업종) → [{yq, sales, stores, open, close}]
+        "foot_hist_by_sangwon": {},  # 상권 → [{yq, foot}]
+        "sales_latest": {},          # (상권,업종) → 최신 분기 sales 원본 row
+        "store_latest": {},          # (상권,업종) → 최신 분기 store 원본 row
+        "pop_latest": {},            # 상권 → 최신 분기 population 원본 row
+        "agg_seoul": {},             # 업종 → {stores, sales} (최신 분기, 원본 합)
+        "agg_gu": {},                # (구,업종) → {stores, sales}
+    }
+    sales = raw.get("sales")
+    store = raw.get("store")
+    pop = raw.get("population")
+
+    def _prep(df, need_industry: bool):
+        if df is None or "기준_년분기_코드" not in df.columns:
+            return None
+        d = df.copy()
+        d["_yq"] = pd.to_numeric(d["기준_년분기_코드"], errors="coerce")
+        d["_sc"] = pd.to_numeric(d.get("상권_코드"), errors="coerce")
+        d = d.dropna(subset=["_yq", "_sc"])
+        d["_yq"] = d["_yq"].astype(int)
+        d["_sc"] = d["_sc"].astype(int)
+        if need_industry:
+            if "서비스_업종_코드" not in d.columns:
+                return None
+            d["_ic"] = d["서비스_업종_코드"].astype(str)
+        return d
+
+    s = _prep(sales, need_industry=True)
+    st = _prep(store, need_industry=True)
+    p = _prep(pop, need_industry=False)
+
+    # ---- 분기 이력 (sales + store를 yq 기준으로 결합) ----
+    sales_hist: dict = {}
+    if s is not None:
+        s["_amt"] = pd.to_numeric(s["당월_매출_금액"], errors="coerce")
+        for (sc, ic), sub in s.groupby(["_sc", "_ic"]):
+            sales_hist[(int(sc), str(ic))] = {
+                int(r["_yq"]): _f(r["_amt"]) for r in sub.to_dict("records")
+            }
+    store_hist: dict = {}
+    if st is not None:
+        stores_col = "전체_점포_수" if "전체_점포_수" in st.columns else "점포_수"
+        for c in [stores_col, "개업_점포_수", "폐업_점포_수"]:
+            if c in st.columns:
+                st[c] = pd.to_numeric(st[c], errors="coerce")
+        for (sc, ic), sub in st.groupby(["_sc", "_ic"]):
+            store_hist[(int(sc), str(ic))] = {
+                int(r["_yq"]): {
+                    "stores": _f(r.get(stores_col)),
+                    "open": _f(r.get("개업_점포_수")),
+                    "close": _f(r.get("폐업_점포_수")),
+                }
+                for r in sub.to_dict("records")
+            }
+    for key in set(sales_hist) | set(store_hist):
+        yqs = sorted(set(sales_hist.get(key, {})) | set(store_hist.get(key, {})))
+        rows = []
+        for yq in yqs:
+            strow = store_hist.get(key, {}).get(yq, {})
+            rows.append({
+                "yq": yq,
+                "sales": sales_hist.get(key, {}).get(yq),
+                "stores": strow.get("stores"),
+                "open": strow.get("open"),
+                "close": strow.get("close"),
+            })
+        out["hist_by_key"][key] = rows
+
+    # ---- 유동인구 이력 (상권 단위 — 21분기) ----
+    if p is not None and "총_유동인구_수" in p.columns:
+        p["_foot"] = pd.to_numeric(p["총_유동인구_수"], errors="coerce")
+        for sc, sub in p.groupby("_sc"):
+            sub = sub.sort_values("_yq")
+            out["foot_hist_by_sangwon"][int(sc)] = [
+                {"yq": int(r["_yq"]), "foot": _f(r["_foot"])} for r in sub.to_dict("records")
+            ]
+
+    # ---- 최신 분기 원본 row (비율·개폐업·프랜차이즈용) ----
+    if s is not None and len(s):
+        latest_yq = int(s["_yq"].max())
+        for r in s[s["_yq"] == latest_yq].to_dict("records"):
+            out["sales_latest"][(int(r["_sc"]), str(r["_ic"]))] = r
+    if st is not None and len(st):
+        latest_yq = int(st["_yq"].max())
+        for r in st[st["_yq"] == latest_yq].to_dict("records"):
+            out["store_latest"][(int(r["_sc"]), str(r["_ic"]))] = r
+    if p is not None and len(p):
+        latest_yq = int(p["_yq"].max())
+        for r in p[p["_yq"] == latest_yq].to_dict("records"):
+            out["pop_latest"][int(r["_sc"])] = r
+
+    # ---- 3단 비교 집계 (최신 분기, 원본 값 합) ----
+    stores_key = "전체_점포_수" if (st is not None and "전체_점포_수" in st.columns) else "점포_수"
+    for (sc, ic), srow in out["store_latest"].items():
+        stores = _f(srow.get(stores_key)) or 0.0
+        srec = out["sales_latest"].get((sc, ic))
+        amt = _f(srec.get("당월_매출_금액")) if srec else None
+        seoul = out["agg_seoul"].setdefault(ic, {"stores": 0.0, "sales": 0.0})
+        seoul["stores"] += stores
+        seoul["sales"] += amt or 0.0
+        gu_name = gu_by_sangwon.get(sc)
+        if gu_name:
+            gu = out["agg_gu"].setdefault((str(gu_name), ic), {"stores": 0.0, "sales": 0.0})
+            gu["stores"] += stores
+            gu["sales"] += amt or 0.0
+    return out
+
 
 # ------------------------------------------------------------------
 # 유틸
@@ -108,13 +258,23 @@ def _confidence(store_count) -> str:
 class ServingData:
     def __init__(self, snap: pd.DataFrame, sangwon_meta: dict,
                  industries: list, survival_by_industry: dict,
-                 data_as_of: str, model_name: str):
+                 data_as_of: str, model_name: str,
+                 detail_sources: dict | None = None):
         self.snap = snap
         self.sangwon_meta = sangwon_meta          # {상권_코드(int): {...}}
         self.industries = industries              # [{code, name}]
         self.survival_by_industry = survival_by_industry  # {업종코드: prob}
         self.data_as_of = data_as_of
         self.model_name = model_name
+        # 상세 분석 소스 (클리핑 전 원본 기반 — _build_detail_sources 참조)
+        d = detail_sources or {}
+        self.hist_by_key = d.get("hist_by_key", {})
+        self.foot_hist_by_sangwon = d.get("foot_hist_by_sangwon", {})
+        self.sales_latest = d.get("sales_latest", {})
+        self.store_latest = d.get("store_latest", {})
+        self.pop_latest = d.get("pop_latest", {})
+        self.agg_seoul = d.get("agg_seoul", {})
+        self.agg_gu = d.get("agg_gu", {})
         self.sources = [
             "서울 열린데이터광장 상권분석서비스 — 추정매출-상권",
             "서울 열린데이터광장 상권분석서비스 — 길단위인구-상권",
@@ -175,9 +335,15 @@ class ServingData:
                 },
             }
 
-        store_count = _f(rec.get("점포_수")) or 0
+        # 점포수·프랜차이즈는 노출 지표이므로 클리핑 전 원본(raw) 우선 (학습 피처와 분리)
+        strow = self.store_latest.get((int(sangwon_code), str(industry_code))) or {}
+        _stores_col = "전체_점포_수" if "전체_점포_수" in strow else "점포_수"
+        _raw_stores = _f(strow.get(_stores_col))
+        store_count = _raw_stores if _raw_stores is not None else (_f(rec.get("점포_수")) or 0)
         total_pop = _f(rec.get("총_유동인구_수"))
-        franchise = _f(rec.get("프랜차이즈_점포_수"))
+        franchise = _f(strow.get("프랜차이즈_점포_수"))
+        if franchise is None:
+            franchise = _f(rec.get("프랜차이즈_점포_수"))
         franchise_ratio = round(franchise / store_count, 4) if (franchise is not None and store_count) else None
 
         survival_prob = self.survival_by_industry.get(str(industry_code))
@@ -220,6 +386,7 @@ class ServingData:
                 "summary": self._narrative(rec, industry_code, survival_prob),
                 "generator": "rule_based",
             },
+            "detail": self._detail(rec, int(sangwon_code), str(industry_code)),
             "meta": {
                 "confidence": _confidence(store_count),
                 "sampleSize": _i(store_count) or 0,
@@ -251,11 +418,121 @@ class ServingData:
                 parts.append(f"동일 업종의 실측 폐업률 기준 3년 생존율은 약 {round(survival_prob*100)}%로 폐업 위험을 고려해야 합니다.")
         return " ".join(parts) if parts else "데이터 기반 해석을 생성할 수 없습니다."
 
+    # ---- 상세 분석 (golmok 벤치마크 확장) ----
+    @staticmethod
+    def _trend_points(rows: list, field: str, max_n: int | None = None) -> list:
+        pts = [
+            {"quarter": _quarter_label(r["yq"] // 10, r["yq"] % 10), "value": _f(r.get(field))}
+            for r in rows if _f(r.get(field)) is not None
+        ]
+        return pts[-max_n:] if max_n else pts
+
+    @staticmethod
+    def _delta(rows: list, field: str) -> dict:
+        """최신 분기 값 대비 전분기/전년동분기 값 (없으면 None)."""
+        if not rows:
+            return {"prev": None, "yoy": None}
+        latest_yq = rows[-1]["yq"]
+        by_yq = {r["yq"]: _f(r.get(field)) for r in rows}
+        prev_yq = latest_yq - 1 if latest_yq % 10 > 1 else (latest_yq // 10 - 1) * 10 + 4
+        return {"prev": by_yq.get(prev_yq), "yoy": by_yq.get(latest_yq - 10)}
+
+    def _detail(self, rec, sangwon_code: int, industry_code: str) -> dict:
+        """
+        리포트 상세 지표 — '클리핑 전 원본(raw CSV)' 값 기반 (모델 예측과 구분).
+        rec(학습용 스냅샷)은 극단치 클리핑이 적용돼 추이·비교가 왜곡되므로 쓰지 않는다.
+        """
+        key = (int(sangwon_code), str(industry_code))
+        rows = self.hist_by_key.get(key, [])
+        foot_rows = self.foot_hist_by_sangwon.get(int(sangwon_code), [])
+        srow = self.sales_latest.get(key) or {}
+        strow = self.store_latest.get(key) or {}
+        prow = self.pop_latest.get(int(sangwon_code)) or {}
+
+        sales_total = _f(srow.get("당월_매출_금액"))
+        stores_col = "전체_점포_수" if "전체_점포_수" in strow else "점포_수"
+        store_count = _f(strow.get(stores_col)) or 0
+        franchise = _f(strow.get("프랜차이즈_점포_수"))
+        general = _f(strow.get("일반_점포_수"))
+        if general is None and franchise is not None and store_count:
+            general = store_count - franchise
+        per_store = _i(sales_total / store_count) if (sales_total is not None and store_count) else None
+
+        sales_delta = self._delta(rows, "sales")
+        store_delta = self._delta(rows, "stores")
+        foot_delta = self._delta(foot_rows, "foot")
+
+        # 3단 비교 (이 상권 / 같은 자치구 상권 합 / 서울 전 상권 합)
+        gu_name = self.sangwon_meta.get(int(sangwon_code), {}).get("gu")
+        se = self.agg_seoul.get(str(industry_code)) or {}
+        gu = (self.agg_gu.get((str(gu_name), str(industry_code))) or {}) if gu_name else {}
+
+        def _per_store_of(agg):
+            st, sa = _f(agg.get("stores")), _f(agg.get("sales"))
+            return _i(sa / st) if (st and sa is not None and st > 0) else None
+
+        return {
+            "sales": {
+                "monthlyTotalKRW": _i(sales_total),
+                "perStoreKRW": per_store,
+                "byDay": _ratio_slices(srow, SALES_DAY_COLS, DAY_LABELS),
+                "byTime": _ratio_slices(srow, SALES_TIME_COLS, TIME_LABELS),
+                "byGender": _ratio_slices(srow, SALES_GENDER_COLS, GENDER_LABELS),
+                "byAge": _ratio_slices(srow, [c for c, _ in AGE_SALES_BANDS],
+                                       [b for _, b in AGE_SALES_BANDS]),
+                "trend": self._trend_points(rows, "sales"),
+                "prev": sales_delta["prev"],
+                "yoy": sales_delta["yoy"],
+                "basis": "card_estimate",
+            },
+            "store": {
+                "openCount": _i(strow.get("개업_점포_수")),
+                "openRate": _f(strow.get("개업_율")),
+                "closeCount": _i(strow.get("폐업_점포_수")),
+                "closeRate": _f(strow.get("폐업_률")),
+                "franchiseCount": _i(franchise),
+                "generalCount": _i(general),
+                "trend": self._trend_points(rows, "stores"),
+                "prev": store_delta["prev"],
+                "yoy": store_delta["yoy"],
+            },
+            "footTraffic": {
+                "byDay": _ratio_slices(prow, POP_DAY_COLS, DAY_LABELS),
+                "byTime": _ratio_slices(prow, POP_TIME_COLS, TIME_LABELS),
+                "byGender": _ratio_slices(prow, POP_GENDER_COLS, GENDER_LABELS),
+                "trend": self._trend_points(foot_rows, "foot", FOOT_TREND_MAX_QUARTERS),
+                "prev": foot_delta["prev"],
+                "yoy": foot_delta["yoy"],
+                "granularity": "sangwon",
+            },
+            "comparison": {
+                "guName": gu_name,
+                "storeCount": {
+                    "sangwon": _i(store_count) if store_count else None,
+                    "gu": _i(gu.get("stores")),
+                    "seoul": _i(se.get("stores")),
+                },
+                "perStoreSalesKRW": {
+                    "sangwon": per_store,
+                    "gu": _per_store_of(gu),
+                    "seoul": _per_store_of(se),
+                },
+                "note": "상권 단위 데이터 집계 기준 (자치구=구 내 상권 합, 서울=전체 상권 합)",
+            },
+        }
+
     # ---- 지역 우선: 상권 내 업종 랭킹 (위치 먼저 플로우) ----
     def _pack_industry_row(self, rec) -> dict:
         icode = str(rec.get("서비스_업종_코드"))
-        store_count = _f(rec.get("점포_수")) or 0
-        franchise = _f(rec.get("프랜차이즈_점포_수"))
+        # 점포수는 노출 지표 — 클리핑 전 원본(raw) 우선 (predict()와 일치)
+        sc = _i(rec.get("상권_코드"))
+        strow = self.store_latest.get((sc, icode)) or {}
+        _stores_col = "전체_점포_수" if "전체_점포_수" in strow else "점포_수"
+        _raw_stores = _f(strow.get(_stores_col))
+        store_count = _raw_stores if _raw_stores is not None else (_f(rec.get("점포_수")) or 0)
+        franchise = _f(strow.get("프랜차이즈_점포_수"))
+        if franchise is None:
+            franchise = _f(rec.get("프랜차이즈_점포_수"))
         fr = round(franchise / store_count, 4) if (franchise is not None and store_count) else None
         pct = _f(rec.get("예상매출_백분위"))
         return {
@@ -472,9 +749,14 @@ def build_serving(verbose: bool = True) -> ServingData:
     )
     industries = [{"code": str(c), "name": str(n)} for c, n in ind_pairs.itertuples(index=False)]
 
+    # 상세 분석 소스 — 클리핑 전 원본(raw)에서 구축 (추이·증감·비교의 정직성)
+    gu_by_sangwon = {code: m.get("gu") for code, m in sangwon_meta.items()}
+    detail_sources = _build_detail_sources(raw, gu_by_sangwon)
+
     serving = ServingData(
         snap=snap, sangwon_meta=sangwon_meta, industries=industries,
         survival_by_industry=survival_by_industry, data_as_of=data_as_of, model_name=model_name,
+        detail_sources=detail_sources,
     )
     if verbose:
         print(f"[serving] 빌드 완료: {len(snap):,}개 상권×업종, "
