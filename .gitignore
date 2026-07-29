@@ -21,3 +21,4 @@ venv/
 # OS/에디터
 .DS_Store
 .vscode/
+data/raw/*.xlsx
